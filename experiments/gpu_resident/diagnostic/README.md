@@ -33,3 +33,16 @@ actual row pitch. Reject unknown or damaged patterns. A marker indicates only
 the sampled fixture region, not the timestamp's validity, whole-frame pixel
 correctness or proof of display. Never use a marker to recover rejected timing
 samples. The isolated marker readback is not a production rendering path.
+
+`SnapshotTests` exercises a renderer-thread **dry** gate with synthetic owning
+handles. Supply a strictly increasing, non-wrapping fixture ID decoded from
+each snapshot (zero is bootstrap), not an acquisition number. The gate burns
+timestamps and IDs even on rejection. Copy or source loss stops the generation;
+discard the gate rather than resetting its history. Each offer can be consumed
+once. A verified right frame can anchor the next distinct pair.
+
+The fixture requires spacing in [20, 200) ms and both samples younger than
+200 ms at the fresh check after construction. The newer timestamp plus 200 ms
+is the job deadline, not permission to ignore an expired older sample. A
+`Verified` result is diagnostic only: no jobs, cross-API retirement, production
+capture, or presentation are exercised by these tests.
