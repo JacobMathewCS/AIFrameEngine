@@ -99,11 +99,11 @@ static void ModelCase(unsigned mode,ID3D11Device* device,ID3D11DeviceContext* im
     const std::shared_ptr<GpuProviderContext>& context,const std::shared_ptr<GpuBoundSession>& session) {
     Pair pair(device,mode); std::array<std::vector<float>,2> expected;
     for(size_t n=0;n<2;++n) {
-        RifePreprocessor pre; std::string error;
+        ResidentBaselinePreprocessor pre; std::string error;
         Require(pre.Initialize(device,W,H,error),error.c_str());
         std::vector<uint8_t> compact;
         Require(pre.Read(immediate,pair.images[n]->view.Get(),1,compact),"baseline resize/read");
-        RifePreprocessor::PackRgb(compact,expected[n]);
+        ResidentBaselinePreprocessor::PackRgb(compact,expected[n]);
     }
     auto memory=Ort::MemoryInfo::CreateCpu(OrtArenaAllocator,OrtMemTypeDefault);
     const std::array<int64_t,4> inShape{1,3,H,W},outShape{1,5,H,W};
@@ -220,6 +220,12 @@ static void Synthetic(ID3D11Device* device,ID3D11DeviceContext* immediate,const 
     std::cout<<"PASS finite_cases=80 publication_cases=2 source_pair_snapshot=1 model_runs=0\n"<<std::flush;
 }
 
+#include <thread>
+#include "submission_failure_tests.h"
+#include "finite_poll_tests.h"
+#include "finite_pipeline_tests.h"
+#include "split_handoff_tests.h"
+
 int wmain(int argc,wchar_t** argv) {
     try {
         const bool warp=argc==2 && std::wstring(argv[1])==L"--warp-no-inference";
@@ -248,7 +254,14 @@ int wmain(int argc,wchar_t** argv) {
             nullptr,0,D3D11_SDK_VERSION,&d11,nullptr,&immediate),"D3D11 device");
         VerifyAdapter(adapter.Get(),device.Get(),d11.Get(),!warp);
         auto context=std::make_shared<GpuProviderContext>(device.Get(),queue.Get());
-        if(!model) { Synthetic(d11.Get(),immediate.Get(),context); return 0; }
+        if(!model) {
+            FinitePipelineTests(context);
+            ReviewFailures(d11.Get(),immediate.Get(),context);
+            FinitePollingTests(context);
+            SplitHandoffTests(d11.Get(),immediate.Get(),context);
+            Synthetic(d11.Get(),immediate.Get(),context);
+            return 0;
+        }
         std::shared_ptr<GpuBoundSession> session;
         try { session=GpuBoundSession::Create(context,modelBytes.data(),modelBytes.size()); }
         catch(...) { Drain(*context); throw; }

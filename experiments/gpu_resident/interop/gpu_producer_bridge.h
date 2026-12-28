@@ -1,6 +1,7 @@
 #pragma once
 #include "gpu_joined_packing.h"
 #include "baseline/rife_preprocessor.h"
+#include "../submission_timing.h"
 #include <d3d11_4.h>
 #include <dxgi1_4.h>
 
@@ -33,7 +34,7 @@ private:
         Ptr<ID3D11Device> device;
         Ptr<ID3D11DeviceContext4> immediate;
         Ptr<ID3D11DeviceContext> deferred;
-        std::array<RifePreprocessor, 2> resize;
+        std::array<ResidentBaselinePreprocessor, 2> resize;
         std::array<Ptr<ID3D11Texture2D>, 2> shared;
         std::array<Ptr<ID3D11Texture2D>, 2> originals;
         std::array<Ptr<ID3D11ShaderResourceView>, 2> originalViews;
@@ -70,15 +71,24 @@ private:
                     td.Format != DXGI_FORMAT_B8G8R8A8_UNORM || td.ArraySize != 1 || td.MipLevels != 1 || td.SampleDesc.Count != 1)
                     throw std::invalid_argument("capture must be single BGRA8 UNORM texture view");
             }
+            ResidentSubmissionTiming::MarkBridge(ResidentSubmissionTiming::BridgePoint::ValidationEnd);
             GpuOrtInputs::Check(device->CreateDeferredContext(0, &deferred), "producer deferred recording");
             Ptr<ID3D11Device5> device5; GpuOrtInputs::Check(device.As(&device5), "producer device5");
             GpuOrtInputs::Check(device5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&fence11)), "producer shared fence");
             Handle fh;
             GpuOrtInputs::Check(fence11->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &fh.value), "fence handle");
             GpuOrtInputs::Check(consumer->OpenSharedHandle(fh.value, IID_PPV_ARGS(&fence12)), "open producer fence");
+            ResidentSubmissionTiming::MarkBridge(ResidentSubmissionTiming::BridgePoint::ContextFenceEnd);
+#ifdef AIFRAME_RESIZE_SHADER_REUSE
+            constexpr bool reuseBytecode = true;
+#else
+            constexpr bool reuseBytecode = false;
+#endif
             for (size_t n = 0; n < 2; ++n) {
                 std::string error;
-                if (!resize[n].Initialize(device.Get(), width, height, error)) throw std::runtime_error(error);
+                if (!resize[n].Initialize(device.Get(), width, height, error, reuseBytecode)) throw std::runtime_error(error);
+                ResidentSubmissionTiming::MarkBridge(n == 0 ? ResidentSubmissionTiming::BridgePoint::Resize0End :
+                    ResidentSubmissionTiming::BridgePoint::Resize1End);
                 D3D11_TEXTURE2D_DESC td{}; td.Width = width; td.Height = height;
                 td.ArraySize = td.MipLevels = td.SampleDesc.Count = 1;
                 td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.Usage = D3D11_USAGE_DEFAULT;
@@ -90,6 +100,8 @@ private:
                 GpuOrtInputs::Check(resource->CreateSharedHandle(nullptr,
                     DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &th.value), "texture handle");
                 GpuOrtInputs::Check(consumer->OpenSharedHandle(th.value, IID_PPV_ARGS(&opened[n])), "open shared texture");
+                ResidentSubmissionTiming::MarkBridge(n == 0 ? ResidentSubmissionTiming::BridgePoint::Shared0End :
+                    ResidentSubmissionTiming::BridgePoint::Shared1End);
                 // Snapshot the original once. Both resize and reconstruction use this
                 // exact owned image; callers cannot supply an unrelated reconstruction pair.
                 Ptr<ID3D11Resource> captureResource; views[n]->GetResource(&captureResource);
@@ -107,10 +119,14 @@ private:
                 GpuOrtInputs::Check(originalResource->CreateSharedHandle(nullptr,
                     DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, nullptr, &originalHandle.value), "original handle");
                 GpuOrtInputs::Check(consumer->OpenSharedHandle(originalHandle.value, IID_PPV_ARGS(&original12[n])), "original open");
+                ResidentSubmissionTiming::MarkBridge(n == 0 ? ResidentSubmissionTiming::BridgePoint::Snapshot0End :
+                    ResidentSubmissionTiming::BridgePoint::Snapshot1End);
                 deferred->CopyResource(originals[n].Get(), captureResource.Get());
                 if (!resize[n].Resize(deferred.Get(), originalViews[n].Get())) throw std::runtime_error("record baseline resize");
                 Ptr<ID3D11Resource> resized; resize[n].OutputView()->GetResource(&resized);
                 deferred->CopyResource(shared[n].Get(), resized.Get());
+                ResidentSubmissionTiming::MarkBridge(n == 0 ? ResidentSubmissionTiming::BridgePoint::Recording0End :
+                    ResidentSubmissionTiming::BridgePoint::Recording1End);
             }
             GpuOrtInputs::Check(deferred->FinishCommandList(FALSE, &commands), "finish producer recording");
         }
@@ -119,12 +135,15 @@ public:
     GpuProducerBridge(std::shared_ptr<GpuProviderContext> context, ID3D11DeviceContext* producerContext,
         std::array<Capture, 2> captures, UINT width, UINT height,
         std::shared_ptr<GpuBoundSession> session = {}) : context_(std::move(context)), session_(session), width_(width), height_(height) {
+        ResidentSubmissionTiming::MarkBridge(ResidentSubmissionTiming::BridgePoint::Begin);
         if (!context_) throw std::invalid_argument("missing provider");
         if (session && !session->BelongsTo(context_.get())) throw std::invalid_argument("bridge session mismatch");
         producer_ = std::make_shared<Producer>(context_->Device(), producerContext, std::move(captures), width, height);
+        ResidentSubmissionTiming::MarkBridge(ResidentSubmissionTiming::BridgePoint::ProducerEnd);
         std::array<GpuJoinedPacking::Source, 2> sources{{
             {producer_->opened[0].Get(), producer_}, {producer_->opened[1].Get(), producer_}}};
         joined_ = std::make_unique<GpuJoinedPacking>(context_, sources, std::move(session));
+        ResidentSubmissionTiming::MarkBridge(ResidentSubmissionTiming::BridgePoint::JoinedEnd);
         // joined owns the producer token before any immediate-context execution.
     }
     GpuProducerBridge(const GpuProducerBridge&) = delete;

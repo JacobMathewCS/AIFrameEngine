@@ -5,6 +5,18 @@ Keep previous entries when adding new ones. See the [contribution guide](../CONT
 
 ## Unreleased
 
+### 2026-12-28 — Separate GPU validation from texture consumption
+
+- Author: Jacob Mathew (@JacobMathewCS) · Branch: `feature/resident-gpu-pipeline`
+- Updated the [standalone GPU experiment](../experiments/gpu_resident/README.md)
+  to poll finite results, retain work across the D3D12/D3D11 handoff and retry
+  failed signals without repeating a draw. Added optional packing and
+  reconstruction shader bytecode reuse and tests for failures and CPU timing.
+- Checks: Windows x64 Release and Debug, both with defaults and with both
+  shader caches enabled. All 32 CTest runs and 14 Python tests passed.
+- Scope: synthetic WARP and CPU tests only. No physical GPU validation,
+  model inference, live capture or changes to the default compositor.
+
 ### 2026-12-28 — Validate resident source identity and timing
 
 - Author: Jacob Mathew (@JacobMathewCS) · Branch: `feature/resident-source-controls`

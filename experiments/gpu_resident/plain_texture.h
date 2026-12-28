@@ -1,5 +1,66 @@
 #pragma once
 #include "interop/gpu_flow_output.h"
+#include "submission_timing.h"
+#include "reconstruction_shader.h"
+
+// Fixed shader/root layout and output format. Never retains a frame or provider.
+class GpuReconstructionPipeline final {
+    template<class T> using Ptr = Microsoft::WRL::ComPtr<T>;
+    friend class PlainTexture;
+    Ptr<ID3D12RootSignature> root_;
+    Ptr<ID3D12PipelineState> pipeline_;
+    static void Check(HRESULT hr, const char* message) { GpuOrtInputs::Check(hr, message); }
+public:
+    explicit GpuReconstructionPipeline(ID3D12Device* device) {
+        if (!device) throw std::invalid_argument("pipeline requires device");
+        D3D12_DESCRIPTOR_RANGE range{}; range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        range.NumDescriptors = 3; range.BaseShaderRegister = 0;
+        D3D12_ROOT_PARAMETER params[2]{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[0].DescriptorTable = {1, &range}; params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        params[1].Descriptor.ShaderRegister = 3; params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_STATIC_SAMPLER_DESC sampler{}; sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+        sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+        sampler.MaxLOD = D3D12_FLOAT32_MAX; sampler.MaxAnisotropy = 1;
+        sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS; sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+        D3D12_ROOT_SIGNATURE_DESC rd{}; rd.NumParameters = 2; rd.pParameters = params;
+        rd.NumStaticSamplers = 1; rd.pStaticSamplers = &sampler;
+        Ptr<ID3DBlob> signature, errors;
+        Check(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &signature, &errors), "reconstruction root serialize");
+        ResidentSubmissionTiming::MarkReconstruction(ResidentSubmissionTiming::ReconstructionPoint::RootSerializeEnd);
+        Check(device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(),
+            IID_PPV_ARGS(&root_)), "reconstruction root");
+        ResidentSubmissionTiming::MarkReconstruction(ResidentSubmissionTiming::ReconstructionPoint::RootEnd);
+#ifdef AIFRAME_RECONSTRUCTION_SHADER_REUSE
+        auto compile = [](ReconstructionShader::Stage stage) { return ReconstructionShader::Shared(stage); };
+#else
+        std::vector<uint8_t> vsBytes, psBytes;
+        auto compile = [&](ReconstructionShader::Stage stage) {
+            auto& bytes = stage == ReconstructionShader::Stage::Vertex ? vsBytes : psBytes;
+            bytes = ReconstructionShader::Compile(stage);
+            return D3D12_SHADER_BYTECODE{bytes.data(), bytes.size()};
+        };
+#endif
+        auto vs = compile(ReconstructionShader::Stage::Vertex);
+        ResidentSubmissionTiming::MarkReconstruction(ResidentSubmissionTiming::ReconstructionPoint::VertexCompileEnd);
+        auto ps = compile(ReconstructionShader::Stage::Pixel);
+        ResidentSubmissionTiming::MarkReconstruction(ResidentSubmissionTiming::ReconstructionPoint::PixelCompileEnd);
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{}; pd.pRootSignature = root_.Get();
+        pd.VS = vs; pd.PS = ps;
+        auto& blend = pd.BlendState.RenderTarget[0]; blend.SrcBlend = blend.SrcBlendAlpha = D3D12_BLEND_ONE;
+        blend.DestBlend = blend.DestBlendAlpha = D3D12_BLEND_ZERO;
+        blend.BlendOp = blend.BlendOpAlpha = D3D12_BLEND_OP_ADD; blend.LogicOp = D3D12_LOGIC_OP_NOOP;
+        blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        pd.SampleMask = UINT_MAX; pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE; pd.RasterizerState.DepthClipEnable = TRUE;
+        pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        pd.NumRenderTargets = 1; pd.RTVFormats[0] = DXGI_FORMAT_B8G8R8A8_UNORM; pd.SampleDesc.Count = 1;
+        Check(device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pipeline_)), "reconstruction pipeline");
+        ResidentSubmissionTiming::MarkReconstruction(ResidentSubmissionTiming::ReconstructionPoint::PipelineEnd);
+    }
+};
 
 // Scratch-only, single-use GPU consumer. No Map, CPU fields, or flow texture upload.
 // Sources: same-device BGRA8 UNORM, ready in COMMON. Flow: finite FP32 NCHW
@@ -30,12 +91,14 @@ public:
     PlainTexture(std::shared_ptr<GpuProviderContext> context, ID3D12Resource* a, ID3D12Resource* b,
         bool sharedOutput = false)
         : context_(std::move(context)), a_(a), b_(b) {
+        ResidentSubmissionTiming::MarkReconstruction(ResidentSubmissionTiming::ReconstructionPoint::Begin);
         if (!context_) throw std::invalid_argument("null reconstruction context");
         const auto ad = Source(a), bd = Source(b);
         if (ad.Width != bd.Width || ad.Height != bd.Height)
             throw std::invalid_argument("reconstruction source dimensions differ");
         width_ = static_cast<UINT>(ad.Width); height_ = ad.Height;
         auto* device = context_->Device();
+        ResidentSubmissionTiming::MarkReconstruction(ResidentSubmissionTiming::ReconstructionPoint::ValidationEnd);
         D3D12_HEAP_PROPERTIES heap{}; heap.Type = D3D12_HEAP_TYPE_DEFAULT;
         heap.CreationNodeMask = heap.VisibleNodeMask = 1;
         auto target = ad; target.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
@@ -70,67 +133,27 @@ public:
         hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = 1; hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
         Check(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&rtv_)), "reconstruction RTV heap");
         device->CreateRenderTargetView(output_.Get(), nullptr, rtv_->GetCPUDescriptorHandleForHeapStart());
-        D3D12_DESCRIPTOR_RANGE range{}; range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-        range.NumDescriptors = 3; range.BaseShaderRegister = 0;
-        D3D12_ROOT_PARAMETER params[2]{};
-        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        params[0].DescriptorTable = {1, &range}; params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-        params[1].Descriptor.ShaderRegister = 3; params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        D3D12_STATIC_SAMPLER_DESC sampler{}; sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
-        sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-        sampler.MaxLOD = D3D12_FLOAT32_MAX; sampler.MaxAnisotropy = 1;
-        sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS; sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-        D3D12_ROOT_SIGNATURE_DESC rd{}; rd.NumParameters = 2; rd.pParameters = params;
-        rd.NumStaticSamplers = 1; rd.pStaticSamplers = &sampler;
-        Ptr<ID3DBlob> signature, errors;
-        Check(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &signature, &errors), "reconstruction root serialize");
-        Check(device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(),
-            IID_PPV_ARGS(&root_)), "reconstruction root");
-        static const char shader[] = R"(
-Texture2D<float4> imageA : register(t0);
-Texture2D<float4> imageB : register(t1);
-Texture2DArray<float> fields : register(t2);
-SamplerState linearClamp : register(s0);
-struct V { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
-V VSMain(uint id : SV_VertexID) {
-    V o; o.uv = float2((id << 1) & 2, id & 2);
-    o.pos = float4(o.uv * float2(2,-2) + float2(-1,1), 0, 1); return o;
-}
-float4 PSMain(V v) : SV_TARGET {
-    float4 f=float4(fields.SampleLevel(linearClamp,float3(v.uv,0),0),
-                    fields.SampleLevel(linearClamp,float3(v.uv,1),0),
-                    fields.SampleLevel(linearClamp,float3(v.uv,2),0),
-                    fields.SampleLevel(linearClamp,float3(v.uv,3),0));
-    float m=saturate(fields.SampleLevel(linearClamp,float3(v.uv,4),0));
-    float3 a = imageA.SampleLevel(linearClamp, v.uv + f.xy/float2(576,320),0).rgb;
-    float3 b = imageB.SampleLevel(linearClamp, v.uv + f.zw/float2(576,320),0).rgb;
-    return float4(lerp(b,a,m),1);
-})";
-        auto compile = [&](const char* entry, const char* profile) {
-            Ptr<ID3DBlob> code;
-            const HRESULT hr = D3DCompile(shader, sizeof(shader)-1, nullptr, nullptr, nullptr, entry, profile,
-                D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_WARNINGS_ARE_ERRORS, 0, &code, &errors);
-            if (FAILED(hr) && errors) throw std::runtime_error(std::string(
-                static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize()));
-            Check(hr, "reconstruction shader"); return code;
-        };
-        auto vs = compile("VSMain", "vs_5_0"), ps = compile("PSMain", "ps_5_0");
-        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd{}; pd.pRootSignature = root_.Get();
-        pd.VS = {vs->GetBufferPointer(), vs->GetBufferSize()}; pd.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
-        auto& blend = pd.BlendState.RenderTarget[0]; blend.SrcBlend = blend.SrcBlendAlpha = D3D12_BLEND_ONE;
-        blend.DestBlend = blend.DestBlendAlpha = D3D12_BLEND_ZERO;
-        blend.BlendOp = blend.BlendOpAlpha = D3D12_BLEND_OP_ADD; blend.LogicOp = D3D12_LOGIC_OP_NOOP;
-        blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-        pd.SampleMask = UINT_MAX; pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-        pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE; pd.RasterizerState.DepthClipEnable = TRUE;
-        pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-        pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        pd.NumRenderTargets = 1; pd.RTVFormats[0] = DXGI_FORMAT_B8G8R8A8_UNORM; pd.SampleDesc.Count = 1;
-        Check(device->CreateGraphicsPipelineState(&pd, IID_PPV_ARGS(&pipeline_)), "reconstruction pipeline");
+        ResidentSubmissionTiming::MarkReconstruction(ResidentSubmissionTiming::ReconstructionPoint::ResourcesEnd);
+#ifdef AIFRAME_RESIDENT_PIPELINE_REUSE
+        if (const auto& cached = context_->reconstructionPipeline_) {
+            root_ = cached->root_;
+            pipeline_ = cached->pipeline_;
+            using namespace ResidentSubmissionTiming;
+            for (auto point = ReconstructionPoint::RootSerializeEnd; point <= ReconstructionPoint::PipelineEnd;
+                 point = static_cast<ReconstructionPoint>(static_cast<size_t>(point) + 1)) MarkReconstruction(point);
+        } else
+#endif
+        {
+            GpuReconstructionPipeline local(device);
+            root_ = std::move(local.root_);
+            pipeline_ = std::move(local.pipeline_);
+        }
         Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator_)), "reconstruction allocator");
+        ResidentSubmissionTiming::MarkReconstruction(ResidentSubmissionTiming::ReconstructionPoint::AllocatorEnd);
         Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator_.Get(), pipeline_.Get(),
             IID_PPV_ARGS(&list_)), "reconstruction list");
+        // Local shader/signature COM cleanup and enclosing allocation are outside these markers.
+        ResidentSubmissionTiming::MarkReconstruction(ResidentSubmissionTiming::ReconstructionPoint::ListEnd);
     }
     PlainTexture(const PlainTexture&) = delete;
     PlainTexture& operator=(const PlainTexture&) = delete;
