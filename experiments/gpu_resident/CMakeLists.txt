@@ -16,7 +16,8 @@ foreach(required include/onnxruntime_cxx_api.h include/dml_provider_factory.h
         message(FATAL_ERROR "Missing ${required}; set AIFRAME_ORT_ROOT to a matching DirectML SDK.")
     endif()
 endforeach()
-add_library(GpuResidentExperiment STATIC interop/gpu_bound_session.cpp compile_check.cpp)
+add_library(GpuResidentExperiment STATIC interop/gpu_bound_session.cpp compile_check.cpp
+    ../../src/resident_capture_pool.cpp)
 target_compile_features(GpuResidentExperiment PUBLIC cxx_std_17)
 target_compile_definitions(GpuResidentExperiment PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
 target_compile_options(GpuResidentExperiment PRIVATE /W4 /WX /EHsc /fp:precise)
@@ -62,17 +63,38 @@ if(BUILD_TESTING)
 
     # Compile separately: the oracle macro changes class definitions, so the test
     # must not link objects compiled without that macro from the isolated library.
-    add_executable(CombinedTest combined_test.cpp interop/gpu_bound_session.cpp)
+    add_executable(CombinedTest combined_test.cpp interop/gpu_bound_session.cpp
+        ../../src/resident_capture_pool.cpp)
     target_compile_features(CombinedTest PRIVATE cxx_std_17)
     target_compile_definitions(CombinedTest PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN AIFRAME_COMBINED_TEST_ORACLES)
     target_compile_options(CombinedTest PRIVATE /W4 /WX /wd4505 /EHsc /fp:precise)
     target_include_directories(CombinedTest SYSTEM PRIVATE "${AIFRAME_ORT_ROOT}/include")
     target_link_libraries(CombinedTest PRIVATE ResidentShaderOptions d3d11.lib d3d12.lib dxgi.lib d3dcompiler.lib
         bcrypt.lib "${AIFRAME_ORT_ROOT}/lib/onnxruntime.lib")
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    resident_unit(ResidentCaptureTest ../../tests/resident_capture_test.cpp)
+    resident_unit(ResidentCaptureBridgeTest ../../tests/resident_capture_bridge_test.cpp)
+    foreach(target ResidentCaptureTest ResidentCaptureBridgeTest)
+        target_link_libraries(${target} PRIVATE GpuResidentExperiment)
+        target_compile_options(${target} PRIVATE /fp:precise)
+    endforeach()
+    set_tests_properties(ResidentCaptureBridgeTest PROPERTIES TIMEOUT 60)
+    add_test(NAME ResidentCaptureFatalTest COMMAND "${Python3_EXECUTABLE}" -I -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/check_resident_capture_fatal.py"
+        "$<TARGET_FILE:ResidentCaptureTest>")
+    set_tests_properties(ResidentCaptureFatalTest PROPERTIES TIMEOUT 30)
+
+    # One copy per configuration, including when building a capture test alone.
+    add_custom_target(ResidentTestRuntime)
+    add_dependencies(CombinedTest ResidentTestRuntime)
+    add_dependencies(ResidentCaptureTest ResidentTestRuntime)
+    add_dependencies(ResidentCaptureBridgeTest ResidentTestRuntime)
     foreach(dll onnxruntime.dll DirectML.dll onnxruntime_providers_shared.dll)
         if(EXISTS "${AIFRAME_ORT_ROOT}/lib/${dll}")
-            add_custom_command(TARGET CombinedTest POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${AIFRAME_ORT_ROOT}/lib/${dll}" "$<TARGET_FILE_DIR:CombinedTest>/${dll}")
+            add_custom_command(TARGET ResidentTestRuntime POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:CombinedTest>"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${AIFRAME_ORT_ROOT}/lib/${dll}" "$<TARGET_FILE_DIR:CombinedTest>/${dll}" VERBATIM)
         endif()
     endforeach()
     add_test(NAME WarpSafety COMMAND CombinedTest --warp-no-inference)

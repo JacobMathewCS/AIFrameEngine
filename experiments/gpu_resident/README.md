@@ -70,6 +70,24 @@ Timeout is diagnostic; it never grants permission to release a submitted job.
 The tests exercise device-loss classification, not physical device removal or
 in-process recovery.
 
+## Capture snapshots and display ownership
+
+The standalone build now uses the repository's `src` and `tests` directories.
+With tests enabled, CMake also requires Python 3 to check fatal exits in two
+bounded child processes. No window or game selection is part of these tests.
+
+`ResidentCapturePool` makes an immutable GPU-local copy of a cropped BGRA8
+texture. The renderer retains the acquisition owner until GPU completion, and
+accounts for each snapshot until its last handle and pending work are gone.
+`ResidentCaptureBridge` accepts ordered pairs from the same pool. Real display
+frames can hold a snapshot handle; generated frames use presentation leases.
+Submitting a draw does not commit the timeline or prove that a frame was shown.
+
+Stop admission and drain submitted jobs before releasing the pool. Call `Begin`,
+drop outstanding aliases and poll until `Release` succeeds. Destroying an
+unreleased pool or exceeding its drain budget terminates the process rather
+than unwinding outstanding GPU work. This is not device recovery.
+
 ## Optional shader reuse
 
 Configure the standalone build with `-DAIFRAME_PACK_SHADER_REUSE=ON` and/or

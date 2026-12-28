@@ -229,6 +229,7 @@ static void Synthetic(ID3D11Device* device,ID3D11DeviceContext* immediate,const 
 #include "resident_presentation_tests.h"
 #include "resident_mailbox_tests.h"
 #include "resident_lifecycle_tests.h"
+#include "resident_display_tests.h"
 
 int wmain(int argc,wchar_t** argv) {
     try {
@@ -267,6 +268,7 @@ int wmain(int argc,wchar_t** argv) {
             ResidentPresentationTests(d11.Get(),immediate.Get(),context);
             ResidentMailboxTests(d11.Get(),immediate.Get(),context);
             ResidentLifecycleTests(d11.Get(),immediate.Get(),context);
+            ResidentDisplayTests(d11.Get(),immediate.Get(),context);
             Synthetic(d11.Get(),immediate.Get(),context);
             return 0;
         }
