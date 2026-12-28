@@ -53,6 +53,23 @@ references so tests do not silently change with the production renderer. It is
 not a bundled third-party SDK. Keep reference changes separate from candidate
 changes when interpreting parity results.
 
+## Frame ownership and shutdown
+
+`ResidentFrameJob` keeps the source pair, inference dependencies and output
+alive across the GPU queues. Only one thread may operate on a job at a time.
+The renderer submits the source work and transfers ownership through a
+single-job mailbox. Queued, working and returned jobs share that one slot.
+Pending polls do not repeat inference. The renderer rechecks the deadline and
+generation before publishing a result.
+
+The presentation pool retains jobs for repeated draws. A timeline token holds
+identity only, not a GPU view. A full pool refuses a new lease rather than
+evicting pending work. On shutdown, stop admission, request worker stop and
+revoke leases. Poll until the worker has joined and all owners have drained.
+Timeout is diagnostic; it never grants permission to release a submitted job.
+The tests exercise device-loss classification, not physical device removal or
+in-process recovery.
+
 ## Optional shader reuse
 
 Configure the standalone build with `-DAIFRAME_PACK_SHADER_REUSE=ON` and/or
