@@ -5,6 +5,18 @@ Keep previous entries when adding new ones. See the [contribution guide](../CONT
 
 ## Unreleased
 
+### 2026-12-28 — Retain resident frame jobs through shutdown
+
+- Author: Jacob Mathew (@JacobMathewCS) · Branch: `feature/resident-frame-jobs`
+- Added frame jobs, a single-job mailbox, renderer-owned presentation leases
+  and explicit worker shutdown to the [GPU experiment](../experiments/gpu_resident/README.md).
+  Rejected or expired frames retain GPU dependencies until retirement.
+- Checks: Windows x64 Release and Debug with default settings and with both
+  shader caches enabled. All 32 CTest runs and 14 Python tests passed. Each
+  WARP run exercised 78 new job, failure, presentation, mailbox and shutdown cases.
+- Scope: synthetic tests only. No model inference, gameplay, physical device
+  removal or changes to the default compositor.
+
 ### 2026-12-28 — Separate GPU validation from texture consumption
 
 - Author: Jacob Mathew (@JacobMathewCS) · Branch: `feature/resident-gpu-pipeline`
