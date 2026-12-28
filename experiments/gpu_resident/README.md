@@ -39,21 +39,33 @@ Set `-DAIFRAME_ORT_ROOT=<absolute SDK directory>` if the matching `include/` and
   pair. Caller captures must remain ready and immutable until producer completion.
 - Dependencies retain command resources, session, inputs and outputs through
   retirement. A timeout is not cancellation. Do not destroy a pending job.
-- NaNs/infinities reject publication. The status wait is bounded but blocking;
-  per-job allocations and waiting are correctness scaffolding, not a speed claim.
-- Device-loss/shutdown recovery, asynchronous renderer/worker handoff, capture
-  leases, pooling, stale-generation/deadline rejection and production selection
-  are unfinished. Do not use this helper directly in the compositor worker.
+- NaNs and infinities reject publication. The finite check can be submitted and
+  polled separately. The bounded blocking wrapper remains available. A timeout
+  leaves the job pending, not safe to destroy.
+- The split texture handoff separates reconstruction from renderer consumption.
+  Keep dependencies alive through the final queue join and retirement, not just
+  the earlier output fence. Retry a failed signal, never the draw callback.
+- These are isolated primitives, not a running capture or presentation loop.
+  Do not use the test driver's blocking waits as a compositor scheduling policy.
 
-`interop/baseline/` contains frozen first-party resize, packing and reconstruction
+`interop/baseline/` contains first-party resize, packing and reconstruction
 references so tests do not silently change with the production renderer. It is
 not a bundled third-party SDK. Keep reference changes separate from candidate
 changes when interpreting parity results.
 
+## Optional shader reuse
+
+Configure the standalone build with `-DAIFRAME_PACK_SHADER_REUSE=ON` and/or
+`-DAIFRAME_RECONSTRUCTION_SHADER_REUSE=ON` to reuse compiled CPU bytecode for
+the corresponding fixed shaders. Both options default to OFF. Shader bytecode
+is not a texture cache: mutable job resources still have their own lifetimes.
+Finite-check pipeline state is scoped to a provider, not shared across devices.
+
 ## Safety checks (no model inference)
 
-The standalone build includes a test executable unless `BUILD_TESTING=OFF`.
-CTest runs WARP synthetic finite/publication checks and rejects a missing mode.
+Unless `BUILD_TESTING=OFF`, CTest runs shader-cache and CPU timing tests,
+WARP synthetic finite/publication and split handoff checks, and a missing-mode
+rejection. Timing tests exercise CPU markers, not GPU durations or displayed FPS.
 Hardware safety is separately opt-in and intentionally restricted to the tested
 NVIDIA device ID `10de:2520`; other GPUs fail that gate rather than silently falling
 back. The library itself does not contain that test-only adapter restriction.

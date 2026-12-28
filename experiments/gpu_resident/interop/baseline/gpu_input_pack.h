@@ -4,71 +4,34 @@
 #include <wrl/client.h>
 #include <array>
 #include <cstring>
+#include <utility>
 #include <stdexcept>
 #include <string>
+#include "../../submission_timing.h"
+#include "input_pack_shader.h"
 
-// Scratch candidate: one immutable input job, one recording. No ORT or CPU image
-// readback. Caller owns submission/fences and retains this object until completion.
-// Input must be a completed BGRA8 UNORM resize, in COMMON, on this D3D12 device.
-// Output is float32 RGB NCHW in UAV state. Bind it on the SAME ordered queue later.
-// This intentionally does not fuse resize: preserve the baseline UNORM quantization.
-class GpuInputPack {
+// Fixed shader/root layout and output format. Never retains a frame or provider.
+class GpuPackPipeline final {
     template<class T> using Ptr = Microsoft::WRL::ComPtr<T>;
-public:
+    friend class GpuInputPack;
+    Ptr<ID3D12RootSignature> root_;
+    Ptr<ID3D12PipelineState> pipeline_;
     static void Check(HRESULT hr, const char* message) {
         if (FAILED(hr)) throw std::runtime_error(std::string(message) + " HRESULT=" +
             std::to_string(static_cast<unsigned long>(hr)));
     }
-    GpuInputPack(ID3D12Device* device, ID3D12Resource* input) : device_(device), input_(input) {
-        if (!device || !input) throw std::invalid_argument("null input/device");
-        Ptr<ID3D12Device> owner;
-        Check(input->GetDevice(IID_PPV_ARGS(&owner)), "input device");
-        if (owner.Get() != device) throw std::invalid_argument("input device mismatch");
-        const auto d = input->GetDesc();
-        if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-            d.Format != DXGI_FORMAT_B8G8R8A8_UNORM || d.DepthOrArraySize != 1 ||
-            d.MipLevels != 1 || d.SampleDesc.Count != 1 || !d.Width || !d.Height ||
-            d.Width > 16384 || d.Height > 16384 || (d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
-            throw std::invalid_argument("expected single BGRA8 UNORM texture");
-        width_ = static_cast<UINT>(d.Width); height_ = d.Height;
-        bytes_ = static_cast<UINT64>(width_) * height_ * 3 * sizeof(float);
-        output_ = Buffer(device, bytes_, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        // One-time 1 KiB normalization table, not image data. Use the same CPU
-        // byte/255.f expression as PackRgb to preserve bit patterns on this build.
-        // A table avoids compiler-dependent shader division/reciprocal rounding.
-        normalization_ = Buffer(device, 1024, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
-        std::array<float,256> table{};
-        for (size_t i = 0; i < table.size(); ++i) table[i] = static_cast<float>(i) / 255.0f;
-        void* mapped = nullptr; D3D12_RANGE empty{0,0};
-        Check(normalization_->Map(0, &empty, &mapped), "normalization map");
-        std::memcpy(mapped, table.data(), sizeof(table));
-        D3D12_RANGE written{0, sizeof(table)}; normalization_->Unmap(0, &written);
-
-        static const char code[] = R"(
-Texture2D<float4> image : register(t0);
-RWByteAddressBuffer tensor : register(u0);
-cbuffer Shape : register(b0) { uint width; uint height; };
-cbuffer Normalization : register(b1) { float4 normalized[64]; };
-float value(float channel) {
-    uint b = (uint)round(saturate(channel) * 255.0f);
-    return normalized[b >> 2][b & 3];
-}
-[numthreads(16,16,1)] void main(uint3 p : SV_DispatchThreadID) {
-    if (p.x >= width || p.y >= height) return;
-    // BGRA format swizzle is performed by the typed SRV: x/y/z are R/G/B.
-    float4 pixel = image.Load(int3(p.xy,0));
-    uint offset = 4 * (p.y * width + p.x), plane = 4 * width * height;
-    tensor.Store(offset, asuint(value(pixel.x)));
-    tensor.Store(offset + plane, asuint(value(pixel.y)));
-    tensor.Store(offset + 2 * plane, asuint(value(pixel.z)));
-})";
-        Ptr<ID3DBlob> shader, errors, signature;
-        const HRESULT compiled = D3DCompile(code, sizeof(code)-1, nullptr, nullptr, nullptr,
-            "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_WARNINGS_ARE_ERRORS,
-            0, &shader, &errors);
-        if (FAILED(compiled) && errors)
-            throw std::runtime_error(std::string(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize()));
-        Check(compiled, "compile input packing shader");
+public:
+    explicit GpuPackPipeline(ID3D12Device* device, size_t timingSlot = 2) {
+        if (!device) throw std::invalid_argument("pipeline requires device");
+#ifdef AIFRAME_PACK_SHADER_REUSE
+        const auto shader = InputPackShader::Shared();
+#else
+        const auto shaderBytes = InputPackShader::Compile();
+        const D3D12_SHADER_BYTECODE shader{shaderBytes.data(), shaderBytes.size()};
+#endif
+        // With reuse enabled this interval measures cold compile or warm lookup.
+        ResidentSubmissionTiming::MarkPack(timingSlot, ResidentSubmissionTiming::PackPoint::CompileEnd);
+        Ptr<ID3DBlob> errors, signature;
         D3D12_DESCRIPTOR_RANGE range{};
         range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; range.NumDescriptors = 1;
         D3D12_ROOT_PARAMETER params[4]{};
@@ -84,9 +47,75 @@ float value(float channel) {
         Check(D3D12SerializeRootSignature(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &signature, &errors), "serialize pack root");
         Check(device->CreateRootSignature(0, signature->GetBufferPointer(), signature->GetBufferSize(),
             IID_PPV_ARGS(&root_)), "pack root");
+        ResidentSubmissionTiming::MarkPack(timingSlot, ResidentSubmissionTiming::PackPoint::RootEnd);
         D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
-        pipeline.pRootSignature = root_.Get(); pipeline.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+        pipeline.pRootSignature = root_.Get(); pipeline.CS = shader;
         Check(device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&pipeline_)), "pack pipeline");
+        ResidentSubmissionTiming::MarkPack(timingSlot, ResidentSubmissionTiming::PackPoint::PipelineEnd);
+    }
+};
+
+// Scratch candidate: one immutable input job, one recording. No ORT or CPU image
+// readback. Caller owns submission/fences and retains this object until completion.
+// Input must be a completed BGRA8 UNORM resize, in COMMON, on this D3D12 device.
+// Output is float32 RGB NCHW in UAV state. Bind it on the SAME ordered queue later.
+// This intentionally does not fuse resize: preserve the baseline UNORM quantization.
+class GpuInputPack {
+    template<class T> using Ptr = Microsoft::WRL::ComPtr<T>;
+public:
+    static void Check(HRESULT hr, const char* message) {
+        if (FAILED(hr)) throw std::runtime_error(std::string(message) + " HRESULT=" +
+            std::to_string(static_cast<unsigned long>(hr)));
+    }
+    GpuInputPack(ID3D12Device* device, ID3D12Resource* input
+#ifdef AIFRAME_RESIDENT_PIPELINE_REUSE
+        , const GpuPackPipeline* cached = nullptr
+#endif
+    ) : device_(device), input_(input) {
+        const auto timingSlot = ResidentSubmissionTiming::BeginPack();
+        if (!device || !input) throw std::invalid_argument("null input/device");
+        Ptr<ID3D12Device> owner;
+        Check(input->GetDevice(IID_PPV_ARGS(&owner)), "input device");
+        if (owner.Get() != device) throw std::invalid_argument("input device mismatch");
+        const auto d = input->GetDesc();
+        if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            d.Format != DXGI_FORMAT_B8G8R8A8_UNORM || d.DepthOrArraySize != 1 ||
+            d.MipLevels != 1 || d.SampleDesc.Count != 1 || !d.Width || !d.Height ||
+            d.Width > 16384 || d.Height > 16384 || (d.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))
+            throw std::invalid_argument("expected single BGRA8 UNORM texture");
+        width_ = static_cast<UINT>(d.Width); height_ = d.Height;
+        bytes_ = static_cast<UINT64>(width_) * height_ * 3 * sizeof(float);
+        ResidentSubmissionTiming::MarkPack(timingSlot, ResidentSubmissionTiming::PackPoint::ValidationEnd);
+        output_ = Buffer(device, bytes_, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        // One-time 1 KiB normalization table, not image data. Use the same CPU
+        // byte/255.f expression as PackRgb to preserve bit patterns on this build.
+        // A table avoids compiler-dependent shader division/reciprocal rounding.
+        normalization_ = Buffer(device, 1024, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+        std::array<float,256> table{};
+        for (size_t i = 0; i < table.size(); ++i) table[i] = static_cast<float>(i) / 255.0f;
+        void* mapped = nullptr; D3D12_RANGE empty{0,0};
+        Check(normalization_->Map(0, &empty, &mapped), "normalization map");
+        std::memcpy(mapped, table.data(), sizeof(table));
+        D3D12_RANGE written{0, sizeof(table)}; normalization_->Unmap(0, &written);
+        ResidentSubmissionTiming::MarkPack(timingSlot, ResidentSubmissionTiming::PackPoint::BuffersEnd);
+
+#ifdef AIFRAME_RESIDENT_PIPELINE_REUSE
+        if (cached) {
+            Ptr<ID3D12Device> pipelineDevice;
+            Check(cached->pipeline_->GetDevice(IID_PPV_ARGS(&pipelineDevice)), "pack pipeline device");
+            if (pipelineDevice.Get() != device) throw std::invalid_argument("pack pipeline device mismatch");
+            root_ = cached->root_;
+            pipeline_ = cached->pipeline_;
+            using namespace ResidentSubmissionTiming;
+            for (auto point = PackPoint::CompileEnd; point <= PackPoint::PipelineEnd;
+                 point = static_cast<PackPoint>(static_cast<size_t>(point) + 1)) MarkPack(timingSlot, point);
+        } else
+#endif
+        {
+            GpuPackPipeline local(device, timingSlot);
+            root_ = std::move(local.root_);
+            pipeline_ = std::move(local.pipeline_);
+        }
         D3D12_DESCRIPTOR_HEAP_DESC heap{};
         heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; heap.NumDescriptors = 1;
         heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
@@ -96,6 +125,7 @@ float value(float channel) {
         srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srv.Texture2D.MipLevels = 1;
         device->CreateShaderResourceView(input, &srv, descriptors_->GetCPUDescriptorHandleForHeapStart());
+        ResidentSubmissionTiming::MarkPack(timingSlot, ResidentSubmissionTiming::PackPoint::DescriptorsEnd);
     }
     GpuInputPack(const GpuInputPack&) = delete;
     GpuInputPack& operator=(const GpuInputPack&) = delete;

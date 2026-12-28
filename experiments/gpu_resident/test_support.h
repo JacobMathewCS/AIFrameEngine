@@ -204,7 +204,7 @@ static std::vector<unsigned char> Reference(ID3D11Device* device, ID3D11DeviceCo
 struct ConsumerOracle {
     ComPtr<ID3D11Texture2D> staging;
     UINT w, h;
-    RifePreprocessor draw;
+    ResidentBaselinePreprocessor draw;
     ConsumerOracle(ID3D11Device* device, UINT width, UINT height) : w(width), h(height) {
         D3D11_TEXTURE2D_DESC d{}; d.Width=w; d.Height=h;
         d.MipLevels=d.ArraySize=d.SampleDesc.Count=1;

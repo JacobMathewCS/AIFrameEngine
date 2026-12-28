@@ -6,16 +6,14 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <stdexcept>
 
 // Render-thread only. Input SRVs must reference immutable, owned capture images.
 // Changes graphics state; the compositor rebinds its display pipeline afterwards.
 // Readback is intentionally synchronous for now, but only at model resolution.
-class RifePreprocessor {
-public:
-    bool Initialize(ID3D11Device* device, UINT width, UINT height, std::string& error) {
-        if (!device || !width || !height) { error = "invalid preprocessing dimensions/device"; return false; }
-        width_ = width;
-        height_ = height;
+class ResidentBaselinePreprocessor {
+    struct Bytecode { std::vector<uint8_t> vs, ps; };
+    static Bytecode CompileBytecode() {
         static const char shader[] = R"(
             Texture2D image : register(t0);
             SamplerState linearClamp : register(s0);
@@ -36,13 +34,41 @@ public:
             hr = D3DCompile(shader, sizeof(shader) - 1, nullptr, nullptr, nullptr,
                 "PSMain", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &ps, &errors);
         }
-        if (FAILED(hr)) {
-            error = errors ? std::string(static_cast<const char*>(errors->GetBufferPointer()), errors->GetBufferSize())
-                           : "preprocess shader compilation failed";
+        if (FAILED(hr) || !vs || !ps || !vs->GetBufferSize() || !ps->GetBufferSize()) {
+            throw std::runtime_error(errors ? std::string(static_cast<const char*>(errors->GetBufferPointer()),
+                errors->GetBufferSize()) : "preprocess shader compilation failed");
+        }
+        const auto bytes = [](ID3DBlob* blob) {
+            const auto* first = static_cast<const uint8_t*>(blob->GetBufferPointer());
+            return std::vector<uint8_t>(first, first + blob->GetBufferSize());
+        };
+        return {bytes(vs.Get()), bytes(ps.Get())};
+    }
+    static const Bytecode& SharedBytecode() {
+        // No device, frame or job references. Failed initialization can retry.
+        static const Bytecode code = CompileBytecode();
+        return code;
+    }
+public:
+    static void PrepareBytecode() { (void)SharedBytecode(); }
+
+    bool Initialize(ID3D11Device* device, UINT width, UINT height, std::string& error,
+                    bool reuseBytecode = false) {
+        if (!device || !width || !height) { error = "invalid preprocessing dimensions/device"; return false; }
+        width_ = width;
+        height_ = height;
+        // The independent reference still compiles its own shader pair.
+        Bytecode local;
+        const Bytecode* code;
+        try {
+            if (!reuseBytecode) local = CompileBytecode();
+            code = reuseBytecode ? &SharedBytecode() : &local;
+        } catch (const std::runtime_error& e) {
+            error = e.what();
             return false;
         }
-        if (FAILED(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vs_)) ||
-            FAILED(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &ps_))) {
+        if (FAILED(device->CreateVertexShader(code->vs.data(), code->vs.size(), nullptr, &vs_)) ||
+            FAILED(device->CreatePixelShader(code->ps.data(), code->ps.size(), nullptr, &ps_))) {
             error = "preprocess shader creation failed"; return false;
         }
         D3D11_SAMPLER_DESC sampler = {};

@@ -1,9 +1,16 @@
 #pragma once
 #include "gpu_ort_inputs.h"
 #include <utility>
+#include <mutex>
 
 class GpuBoundSession;
 class GpuResidentRun;
+class GpuFinitePipeline;
+#ifdef AIFRAME_RESIDENT_PIPELINE_REUSE
+class GpuPackPipeline;
+class GpuReconstructionPipeline;
+#endif
+class FiniteFields;
 
 // Scratch provider context: borrows no external DLL/device/queue lifetime.
 // Model loading is restricted to GpuBoundSession. Options are private/configured once.
@@ -54,6 +61,7 @@ public:
     const OrtDmlApi* Api() const noexcept { return api_; }
 private:
     friend class GpuBoundSession;
+    friend class FiniteFields;
     Module module_; // released last
     Ort::Env env_{ORT_LOGGING_LEVEL_WARNING, "ScratchProviderNoInference"};
     Ptr<ID3D12Device> device_;
@@ -61,6 +69,19 @@ private:
     Ptr<IDMLDevice> dml_;
     const OrtDmlApi* api_ = nullptr;
     Ort::SessionOptions options_;
+    // One immutable scan pipeline per provider domain, never a process-global
+    // device cache. Scans retain this context through their outer retirement owner.
+    std::once_flag finitePipelineOnce_;
+    std::shared_ptr<const GpuFinitePipeline> finitePipeline_;
+#ifdef AIFRAME_RESIDENT_PIPELINE_REUSE
+    // Written only by the admission-enabled session before provider publication.
+    // No mutable frame state, queue work, or back-reference to this context.
+    friend class ResidentSessionDomain;
+    friend class GpuJoinedPacking;
+    friend class PlainTexture;
+    std::shared_ptr<const GpuPackPipeline> packPipeline_;
+    std::shared_ptr<const GpuReconstructionPipeline> reconstructionPipeline_;
+#endif
 };
 
 // Factory-only session identity. No raw session/options accessor. The narrow
@@ -77,6 +98,7 @@ public:
     void ValidateFlowContract();
 private:
     friend class GpuResidentRun;
+    friend class ResidentFrameJob;
     void RunResident(const std::array<const OrtValue*, 2>& inputs, OrtValue* output);
     GpuBoundSession(std::shared_ptr<GpuProviderContext> context, const void* modelBytes, size_t modelSize);
     std::shared_ptr<GpuProviderContext> context_; // outlives session, including env/DLL

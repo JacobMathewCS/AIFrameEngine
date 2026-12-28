@@ -2,11 +2,12 @@
 #include "gpu_submission_owner.h"
 #include "baseline/gpu_input_pack.h"
 
-// Scratch-only fixed-shape output ownership prototype. No model or Run API.
-// Single worker, one submission, no reuse. Callback borrows the tensor/resource
+// Experimental fixed-shape output owner. No public model or Run API.
+// Single worker, one submission and one private typed continuation, no reuse.
+// Callback borrows the tensor/resource
 // only for enqueueing work on the supplied queue. It must not retain either.
 // All external lists/allocators/inputs/session must be held by dependencies.
-// A future inference integration must validate session identity and model shape.
+// Typed inference owners validate session identity and model shape.
 class GpuFlowOutput {
     template<class T> using Ptr = Microsoft::WRL::ComPtr<T>;
 public:
@@ -54,7 +55,7 @@ public:
     }
     void RetrySignal(Signal signal = GpuOrtInputs::QueueSignal) {
         if (state_ != State::Unfenced || !signal) throw std::logic_error("output signal retry unavailable");
-        const HRESULT hr = signal(context_->Queue(), fence_.Get(), 1);
+        const HRESULT hr = signal(context_->Queue(), fence_.Get(), fenceValue_);
         if (SUCCEEDED(hr)) state_ = State::Pending;
         else if (FAILED(context_->Device()->GetDeviceRemovedReason())) state_ = State::DeviceLost;
         GpuOrtInputs::Check(hr, "output retirement signal");
@@ -63,9 +64,10 @@ public:
         if (state_ == State::Complete) return Observation::Complete;
         if (state_ == State::DeviceLost) return Observation::DeviceLost;
         if (state_ != State::Pending && state_ != State::Unfenced) return Observation::Pending;
-        const auto status = GpuOrtInputs::Classify(fence_->GetCompletedValue(), context_->Device()->GetDeviceRemovedReason());
+        const auto completed = fence_->GetCompletedValue();
+        const auto status = GpuOrtInputs::Classify(completed, context_->Device()->GetDeviceRemovedReason());
         if (status == Observation::DeviceLost) state_ = State::DeviceLost;
-        else if (status == Observation::Complete && state_ == State::Pending) state_ = State::Complete;
+        else if (completed >= fenceValue_ && state_ == State::Pending) state_ = State::Complete;
         return state_ == State::Complete ? Observation::Complete :
             state_ == State::DeviceLost ? Observation::DeviceLost : Observation::Pending;
     }
@@ -82,6 +84,23 @@ public:
         }
     }
 private:
+    friend class ResidentFrameJob;
+    // Only the typed frame job can schedule one post-scan continuation. The tensor,
+    // allocation wrapper and dependencies stay owned here; no borrowed handle is
+    // exported. Fence 1 must be complete, and cannot retire the later fence-2 work.
+    template<class Consumer> void Continue(Consumer&& consumer, Signal signal = GpuOrtInputs::QueueSignal) {
+        if (state_ != State::Complete || fenceValue_ != 1 || !signal)
+            throw std::logic_error("output continuation unavailable");
+        GpuOrtInputs::Check(context_->Device()->GetDeviceRemovedReason(), "output continuation device");
+        fenceValue_ = 2;
+        state_ = State::Consuming;
+        std::exception_ptr error;
+        try { consumer(tensor_.resource.Get(), context_->Queue()); }
+        catch (...) { error = std::current_exception(); }
+        state_ = State::Unfenced;
+        RetrySignal(signal);
+        if (error) std::rethrow_exception(error);
+    }
     struct Tensor {
         const OrtDmlApi* api = nullptr;
         Ptr<ID3D12Resource> resource;
@@ -101,4 +120,5 @@ private:
     Ptr<ID3D12Fence> fence_;
     Tensor tensor_;
     State state_ = State::Ready;
+    UINT64 fenceValue_ = 1;
 };
