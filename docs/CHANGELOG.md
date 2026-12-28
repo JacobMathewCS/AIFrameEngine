@@ -5,6 +5,18 @@ Keep previous entries when adding new ones. See the [contribution guide](../CONT
 
 ## Unreleased
 
+### 2026-12-28 — Retain GPU capture snapshots through bridge retirement
+
+- Author: Jacob Mathew (@JacobMathewCS) · Branch: `feature/resident-capture-pool`
+- Added a bounded snapshot pool, capture bridge and display handles to the
+  [standalone experiment](../experiments/gpu_resident/README.md). Source
+  overwrite and dropped handles must not invalidate pending GPU work.
+- Checks: Windows x64 Release and Debug with shader reuse off and on. All
+  44 CTest runs and 14 Python tests passed. The optimized Python fatal-exit
+  checker accepted one valid control and rejected five invalid controls.
+- Scope: synthetic WARP textures only, no live capture or inference. Two
+  child processes per configuration intentionally exercised terminal failures.
+
 ### 2026-12-28 — Retain resident frame jobs through shutdown
 
 - Author: Jacob Mathew (@JacobMathewCS) · Branch: `feature/resident-frame-jobs`
